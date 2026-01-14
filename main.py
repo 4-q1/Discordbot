@@ -2,140 +2,62 @@ import os
 import asyncio
 import discord
 from discord.ext import commands
-from aiohttp import web
+from aiohttp import web, ClientSession
 
-# 環境変数から取得（Renderの設定画面で指定）
 TOKEN = os.environ.get("DISCORD_TOKEN", "")
 PORT = int(os.environ.get("PORT", "10000"))
+WEBHOOK_URL_A = os.environ.get("WEBHOOK_URL_A", "") # サーバーA用のWebhook
 
-# あなたがコピーしたチャンネルIDを反映
 CHANNEL_A_ID = 1460896758967042210
 CHANNEL_B_ID = 1460975042283307018
 
-EDIT_DEBOUNCE_SECONDS = 30
-
 intents = discord.Intents.default()
-intents.guilds = True
 intents.messages = True
-intents.message_content = True # 特権インテント：Developer Portalで要ON
+intents.message_content = True
+intents.guilds = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-def peer_channel_id(channel_id: int):
-    if channel_id == CHANNEL_A_ID:
-        return CHANNEL_B_ID
-    if channel_id == CHANNEL_B_ID:
-        return CHANNEL_A_ID
-    return None
-
-def is_relay_channel(channel_id: int) -> bool:
-    return channel_id in (CHANNEL_A_ID, CHANNEL_B_ID)
-
-async def get_text_channel(channel_id: int) -> discord.TextChannel | None:
-    try:
-        ch = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
-    except discord.HTTPException:
-        return None
-    return ch if isinstance(ch, discord.TextChannel) else None
-
-# ===== 編集デバウンス用（メモリ保存） =====
-_edit_latest: dict[tuple[int, int], dict] = {}
-_edit_task: dict[tuple[int, int], asyncio.Task] = {}
-
-async def _flush_edit(key: tuple[int, int]):
-    try:
-        await asyncio.sleep(EDIT_DEBOUNCE_SECONDS)
-    except asyncio.CancelledError:
-        return
-
-    data = _edit_latest.pop(key, None)
-    _edit_task.pop(key, None)
-    if not data:
-        return
-
-    peer_id = data["peer_id"]
-    peer_ch = await get_text_channel(peer_id)
-    if not peer_ch:
-        return
-
-    after_text = (data.get("content") or "").strip()
-    if not after_text:
-        return
-
-    header = f"[EDIT] {data['author']} edited in {data['guild']}#{data['channel']}"
-    body = f"{after_text}\n\nSource: {data['jump_url']}"
-    await peer_ch.send(f"{header}\n{body}")
-
-# ==============================================
+async def send_via_webhook(content, author):
+    """Webhookを使用して、名前とアイコンをコピーして投稿する"""
+    async with ClientSession() as session:
+        webhook = discord.Webhook.from_url(WEBHOOK_URL_A, session=session)
+        await webhook.send(
+            content=content,
+            username=author.display_name,
+            avatar_url=author.display_avatar.url
+        )
 
 @bot.event
 async def on_ready():
-    print(f"Logged in as {bot.user} (id={bot.user.id})")
+    print(f"Logged in as {bot.user}")
 
 @bot.event
 async def on_message(message: discord.Message):
-    # 自分以外の全ユーザー・Botを通す（無限ループ防止のため自分だけ除外）
     if message.author.id == bot.user.id:
         return
-    
-    if not message.guild or not isinstance(message.channel, discord.TextChannel):
-        return
-    if not is_relay_channel(message.channel.id):
-        return
-
-    peer_id = peer_channel_id(message.channel.id)
-    if peer_id is None:
-        return
-
-    peer_ch = await get_text_channel(peer_id)
-    if not peer_ch:
+    if not message.guild or message.channel.id not in (CHANNEL_A_ID, CHANNEL_B_ID):
         return
 
     content = (message.content or "").strip()
     if not content:
-        # メッセージ本文がない場合は、ファイル添付などの可能性もありますが
-        # ここではテキストのみを対象としています
         return
 
-    header = f"[{message.guild.name}#{message.channel.name}] {message.author.display_name}:"
-    await peer_ch.send(f"{header}\n{content}")
+    # サーバーBからサーバーAへ送る場合 (Webhookで人間っぽく送る)
+    if message.channel.id == CHANNEL_B_ID:
+        if WEBHOOK_URL_A:
+            await send_via_webhook(content, message.author)
+        else:
+            print("Webhook URL for A is not set.")
 
-@bot.event
-async def on_message_edit(before: discord.Message, after: discord.Message):
-    if after.author.id == bot.user.id:
-        return
-        
-    if not after.guild or not isinstance(after.channel, discord.TextChannel):
-        return
-    if not is_relay_channel(after.channel.id):
-        return
+    # サーバーAからサーバーBへ送る場合 (これまで通りのBot送信)
+    elif message.channel.id == CHANNEL_A_ID:
+        target_ch = bot.get_channel(CHANNEL_B_ID) or await bot.fetch_channel(CHANNEL_B_ID)
+        if target_ch:
+            header = f"[{message.guild.name}#{message.channel.name}] {message.author.display_name}:"
+            await target_ch.send(f"{header}\n{content}")
 
-    before_text = (before.content or "").strip()
-    after_text = (after.content or "").strip()
-    if before_text == after_text:
-        return
-
-    peer_id = peer_channel_id(after.channel.id)
-    if peer_id is None:
-        return
-
-    key = (after.channel.id, after.id)
-    _edit_latest[key] = {
-        "peer_id": peer_id,
-        "content": after.content or "",
-        "jump_url": after.jump_url,
-        "author": after.author.display_name,
-        "guild": after.guild.name,
-        "channel": after.channel.name,
-    }
-
-    t = _edit_task.get(key)
-    if t and not t.done():
-        t.cancel()
-
-    _edit_task[key] = asyncio.create_task(_flush_edit(key))
-
-# Renderのスリープ防止用Webサーバー
+# Webサーバー(UptimeRobot用)
 async def health(request):
     return web.Response(text="ok")
 
@@ -152,8 +74,4 @@ async def main():
     await bot.start(TOKEN)
 
 if __name__ == "__main__":
-    if not TOKEN:
-        # ローカル実行時にトークンがない場合のエラーメッセージ
-        print("Error: DISCORD_TOKEN is not set.")
-    else:
-        asyncio.run(main())
+    asyncio.run(main())
